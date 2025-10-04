@@ -1,0 +1,608 @@
+# sistema_notas.py
+import sqlite3
+import hashlib
+import tkinter as tk
+from tkinter import ttk, messagebox
+import json  # <- NOVO: Para gerenciar o arquivo de configuração
+import base64 # <- NOVO: Para ofuscar (codificar) os dados salvos
+
+# --- CONFIGURAÇÃO ---
+DB = "notas.db"
+CONFIG_FILE = "config.json" # <- NOVO: Nome do arquivo para salvar o login
+
+# --- FUNÇÕES HELPER ---
+
+# NOVO: Funções para salvar e carregar credenciais
+def salvar_credenciais(nome, cpf):
+    """Salva o nome e o CPF no arquivo de configuração, codificados em Base64."""
+    if nome and cpf:
+        # Codifica o nome e o cpf para não ficarem em texto plano
+        nome_b64 = base64.b64encode(nome.encode('utf-8')).decode('utf-8')
+        cpf_b64 = base64.b64encode(cpf.encode('utf-8')).decode('utf-8')
+        config_data = {"nome": nome_b64, "cpf": cpf_b64}
+    else:
+        config_data = {} # Salva um dicionário vazio para limpar
+
+    with open(CONFIG_FILE, 'w') as f:
+        json.dump(config_data, f)
+
+def carregar_credenciais():
+    """Carrega as credenciais do arquivo de configuração, se existirem."""
+    try:
+        with open(CONFIG_FILE, 'r') as f:
+            config_data = json.load(f)
+            # Decodifica o nome e o cpf
+            nome = base64.b64decode(config_data.get("nome", "")).decode('utf-8')
+            cpf = base64.b64decode(config_data.get("cpf", "")).decode('utf-8')
+            return nome, cpf
+    except (FileNotFoundError, json.JSONDecodeError, KeyError):
+        # Se o arquivo não existe ou está corrompido, retorna nada
+        return None, None
+
+def hash_cpf(cpf: str) -> str:
+    """Hashes the CPF string using SHA-256."""
+    return hashlib.sha256(cpf.strip().encode("utf-8")).hexdigest()
+
+def init_db():
+    """Initializes the database and creates the necessary tables with cascade rules."""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("PRAGMA foreign_keys = ON;")
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS usuarios (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            cpf_hash TEXT NOT NULL UNIQUE,
+            tipo TEXT NOT NULL CHECK(tipo IN ('professor','aluno'))
+        );
+    ''')
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS materias (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            id_professor INTEGER,
+            FOREIGN KEY(id_professor) REFERENCES usuarios(id) ON DELETE SET NULL
+        );
+    ''')
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS notas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id_aluno INTEGER NOT NULL,
+            id_materia INTEGER NOT NULL,
+            avaliacao1 REAL DEFAULT NULL,
+            avaliacao2 REAL DEFAULT NULL,
+            avaliacao3 REAL DEFAULT NULL,
+            avaliacao4 REAL DEFAULT NULL,
+            media REAL DEFAULT NULL,
+            FOREIGN KEY(id_aluno) REFERENCES usuarios(id) ON DELETE CASCADE,
+            FOREIGN KEY(id_materia) REFERENCES materias(id) ON DELETE CASCADE,
+            UNIQUE(id_aluno, id_materia)
+        );
+    ''')
+    conn.commit()
+    conn.close()
+
+def create_sample_account_if_none():
+    """Creates a default professor account if the database is empty."""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM usuarios;")
+    cnt = c.fetchone()[0]
+    if cnt == 0:
+        default_prof_name = "Professor Admin"
+        default_prof_cpf = "00000000000"
+        c.execute("INSERT INTO usuarios (nome, cpf_hash, tipo) VALUES (?, ?, ?)",
+                  (default_prof_name, hash_cpf(default_prof_cpf), "professor"))
+        conn.commit()
+        print(f"Conta criada -> Nome: {default_prof_name} | CPF: {default_prof_cpf}")
+    conn.close()
+
+# ---------- Helpers (Funções do Banco de Dados) ----------
+def find_user_by_name_and_cpf(nome, cpf):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    cpf_h = hash_cpf(cpf)
+    c.execute("SELECT id, nome, tipo FROM usuarios WHERE nome = ? AND cpf_hash = ?", (nome, cpf_h))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+def list_users(tipo):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("SELECT id, nome FROM usuarios WHERE tipo=? ORDER BY nome;", (tipo,))
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+def list_materias_for_prof(prof_id=None):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    if prof_id:
+        c.execute("SELECT id, nome FROM materias WHERE id_professor = ? ORDER BY nome;", (prof_id,))
+    else:
+        c.execute("SELECT id, nome FROM materias ORDER BY nome;")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+def add_usuario(nome, cpf, tipo):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    uid = None
+    try:
+        c.execute("INSERT INTO usuarios (nome, cpf_hash, tipo) VALUES (?, ?, ?)", (nome, hash_cpf(cpf), tipo))
+        conn.commit()
+        uid = c.lastrowid
+    except sqlite3.IntegrityError:
+        pass
+    conn.close()
+    return uid
+
+def delete_usuario(user_id):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("PRAGMA foreign_keys = ON;")
+    c.execute("DELETE FROM usuarios WHERE id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+
+def add_materia(nome, id_professor):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("INSERT INTO materias (nome, id_professor) VALUES (?, ?)", (nome, id_professor))
+    conn.commit()
+    mid = c.lastrowid
+    conn.close()
+    return mid
+
+def delete_materia(materia_id):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("PRAGMA foreign_keys = ON;")
+    c.execute("DELETE FROM materias WHERE id = ?", (materia_id,))
+    conn.commit()
+    conn.close()
+
+def upsert_notas(id_aluno, id_materia, a1, a2, a3, a4):
+    notas_validas = [n for n in (a1, a2, a3, a4) if n is not None]
+    if notas_validas:
+        media = round(sum(notas_validas) / len(notas_validas), 2)
+    else:
+        media = None
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("SELECT id FROM notas WHERE id_aluno=? AND id_materia=?", (id_aluno, id_materia))
+    if c.fetchone():
+        c.execute('''
+            UPDATE notas SET avaliacao1=?, avaliacao2=?, avaliacao3=?, avaliacao4=?, media=? 
+            WHERE id_aluno=? AND id_materia=?
+        ''', (a1, a2, a3, a4, media, id_aluno, id_materia))
+    else:
+        c.execute('''
+            INSERT INTO notas (id_aluno, id_materia, avaliacao1, avaliacao2, avaliacao3, avaliacao4, media)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        ''', (id_aluno, id_materia, a1, a2, a3, a4, media))
+    conn.commit()
+    conn.close()
+    return media
+
+def get_notas_for_student(id_aluno):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute('''
+        SELECT m.nome, n.avaliacao1, n.avaliacao2, n.avaliacao3, n.avaliacao4, n.media, m.id
+        FROM materias m
+        LEFT JOIN notas n ON m.id = n.id_materia AND n.id_aluno = ?
+        ORDER BY m.nome;
+    ''', (id_aluno,))
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+def get_notas_for_specific_student_and_subject(id_aluno, id_materia):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute('''
+        SELECT avaliacao1, avaliacao2, avaliacao3, avaliacao4 
+        FROM notas 
+        WHERE id_aluno = ? AND id_materia = ?
+    ''', (id_aluno, id_materia))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+# ---------- UI ----------
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("Sistema de Notas")
+        root.geometry("900x600")
+        self.current_user = None
+
+        self.login_frame = ttk.Frame(root, padding=20)
+        self.login_frame.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(self.login_frame, text="Login", font=("Helvetica", 18)).pack(pady=(0,10))
+        lf = ttk.Frame(self.login_frame)
+        lf.pack(pady=10)
+
+        ttk.Label(lf, text="Nome completo:").grid(row=0, column=0, sticky=tk.W, pady=4)
+        self.entry_nome = ttk.Entry(lf, width=40)
+        self.entry_nome.grid(row=0, column=1, pady=4, padx=8)
+
+        ttk.Label(lf, text="CPF (senha):").grid(row=1, column=0, sticky=tk.W, pady=4)
+        self.entry_cpf = ttk.Entry(lf, width=40, show="*")
+        self.entry_cpf.grid(row=1, column=1, pady=4, padx=8)
+
+        # NOVO: Checkbox "Lembrar-me"
+        self.remember_var = tk.BooleanVar()
+        check_remember = ttk.Checkbutton(lf, text="Lembrar-me", variable=self.remember_var)
+        check_remember.grid(row=2, column=1, sticky=tk.W, pady=8, padx=8)
+
+        btn_frame = ttk.Frame(self.login_frame)
+        btn_frame.pack(pady=12)
+        ttk.Button(btn_frame, text="Entrar", command=self.try_login).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Sair", command=root.quit).pack(side=tk.LEFT, padx=5)
+
+        ttk.Label(self.login_frame, text="Conta inicial: Nome='Professor Admin' | CPF='00000000000'", foreground="gray").pack()
+
+        self.prof_frame = ttk.Frame(root, padding=10)
+        self.aluno_frame = ttk.Frame(root, padding=10)
+
+        # NOVO: Carrega as credenciais ao iniciar o app
+        self.preencher_credenciais_salvas()
+
+    def preencher_credenciais_salvas(self):
+        """Preenche os campos de login com os dados salvos."""
+        nome, cpf = carregar_credenciais()
+        if nome and cpf:
+            self.entry_nome.insert(0, nome)
+            self.entry_cpf.insert(0, cpf)
+            self.remember_var.set(True) # Marca a caixa se encontrou dados
+
+    def try_login(self):
+        nome = self.entry_nome.get().strip()
+        cpf = self.entry_cpf.get().strip()
+        
+        # NOVO: Lógica para salvar ou limpar credenciais
+        if self.remember_var.get():
+            salvar_credenciais(nome, cpf)
+        else:
+            salvar_credenciais(None, None) # Limpa se a caixa não estiver marcada
+
+        usr = find_user_by_name_and_cpf(nome, cpf)
+        if not usr:
+            messagebox.showerror("Login", "Usuário ou senha incorretos.")
+            return
+
+        self.current_user = usr
+        self.login_frame.pack_forget()
+        if usr[2] == "professor":
+            self.show_professor_dashboard()
+        else:
+            self.show_aluno_dashboard()
+
+    # (O restante do código das telas de professor e aluno permanece o mesmo)
+    # ...
+    # ... (cole aqui todo o seu código das funções show_professor_dashboard, show_aluno_dashboard, etc.)
+    # ...
+
+    def logout(self):
+        self.current_user = None
+        self.prof_frame.pack_forget()
+        self.aluno_frame.pack_forget()
+        # Limpa os campos de texto no logout
+        self.entry_nome.delete(0, tk.END)
+        self.entry_cpf.delete(0, tk.END)
+        # Recarrega os dados salvos (se existirem)
+        self.preencher_credenciais_salvas()
+        self.login_frame.pack(fill=tk.BOTH, expand=True)
+    
+    # ---------- PROFESSOR ----------
+    def show_professor_dashboard(self):
+        for w in self.prof_frame.winfo_children():
+            w.destroy()
+        self.prof_frame.pack(fill=tk.BOTH, expand=True)
+        header = ttk.Frame(self.prof_frame)
+        header.pack(fill=tk.X)
+        ttk.Label(header, text=f"Painel do Professor — {self.current_user[1]}", font=("Helvetica", 16)).pack(side=tk.LEFT)
+        ttk.Button(header, text="Logout", command=self.logout).pack(side=tk.RIGHT)
+        content = ttk.Notebook(self.prof_frame)
+        content.pack(fill=tk.BOTH, expand=True, pady=10)
+        t1 = ttk.Frame(content, padding=10)
+        content.add(t1, text="Alunos")
+        self.build_users_tab(t1, "aluno")
+        t2 = ttk.Frame(content, padding=10)
+        content.add(t2, text="Professores")
+        self.build_users_tab(t2, "professor")
+        t3 = ttk.Frame(content, padding=10)
+        content.add(t3, text="Matérias")
+        self.build_materias_tab(t3)
+        t4 = ttk.Frame(content, padding=10)
+        content.add(t4, text="Lançar Notas")
+        self.build_lancar_notas_tab(t4)
+        t5 = ttk.Frame(content, padding=10)
+        content.add(t5, text="Consultar Notas")
+        self.build_consulta_notas_prof(t5)
+
+    def build_users_tab(self, parent, tipo):
+        frm = ttk.Frame(parent)
+        frm.pack(fill=tk.BOTH, expand=True)
+        button_frame = ttk.Frame(frm)
+        button_frame.pack(pady=6, fill=tk.X)
+        ttk.Button(button_frame, text=f"Cadastrar {tipo.title()}", command=lambda: self.cadastrar_usuario_popup(tipo, frm)).pack(side=tk.LEFT, padx=(0,5))
+        tree = ttk.Treeview(frm, columns=("id","nome"), show="headings", height=12)
+        ttk.Button(button_frame, text=f"Excluir {tipo.title()} Selecionado", command=lambda: self.delete_selected_user(tree, tipo)).pack(side=tk.LEFT)
+        tree.heading("id", text="ID")
+        tree.heading("nome", text="Nome")
+        tree.column("id", width=50, anchor=tk.CENTER)
+        tree.pack(fill=tk.BOTH, expand=True, pady=8)
+        self.refresh_users_tree(tree, tipo)
+    
+    def delete_selected_user(self, tree, tipo):
+        selected_item = tree.selection()
+        if not selected_item:
+            messagebox.showwarning("Excluir", f"Selecione um {tipo} para excluir.")
+            return
+        user_id = int(tree.item(selected_item[0])['values'][0])
+        user_name = tree.item(selected_item[0])['values'][1]
+        if user_id == self.current_user[0]:
+            messagebox.showerror("Erro", "Você não pode excluir sua própria conta.")
+            return
+        if messagebox.askyesno("Confirmar Exclusão", f"Tem certeza que deseja excluir '{user_name}'?\nTODOS os dados associados (como notas) serão perdidos permanentemente."):
+            delete_usuario(user_id)
+            messagebox.showinfo("Sucesso", f"{tipo.title()} '{user_name}' foi excluído com sucesso.")
+            self.refresh_users_tree(tree, tipo)
+
+    def refresh_users_tree(self, tree, tipo):
+        for i in tree.get_children():
+            tree.delete(i)
+        for uid, nome in list_users(tipo):
+            tree.insert("", tk.END, values=(uid, nome))
+
+    def cadastrar_usuario_popup(self, tipo, parent_frame):
+        popup = tk.Toplevel(self.root)
+        popup.title(f"Cadastrar {tipo.title()}")
+        ttk.Label(popup, text="Nome completo:").grid(row=0, column=0, padx=8, pady=6, sticky=tk.W)
+        e_nome = ttk.Entry(popup, width=40)
+        e_nome.grid(row=0, column=1, padx=8, pady=6)
+        ttk.Label(popup, text="CPF (senha):").grid(row=1, column=0, padx=8, pady=6, sticky=tk.W)
+        e_cpf = ttk.Entry(popup, width=40)
+        e_cpf.grid(row=1, column=1, padx=8, pady=6)
+        def salvar():
+            uid = add_usuario(e_nome.get().strip(), e_cpf.get().strip(), tipo)
+            if uid:
+                messagebox.showinfo("Cadastrar", f"{tipo.title()} cadastrado com ID {uid}")
+                tree = parent_frame.children['!treeview']
+                self.refresh_users_tree(tree, tipo)
+                popup.destroy()
+            else:
+                messagebox.showerror("Cadastrar", "Erro: CPF já existe.")
+        ttk.Button(popup, text="Salvar", command=salvar).grid(row=2, column=1, pady=10, sticky=tk.E)
+
+    def build_materias_tab(self, parent):
+        frm = ttk.Frame(parent)
+        frm.pack(fill=tk.BOTH, expand=True)
+        button_frame = ttk.Frame(frm)
+        button_frame.pack(pady=6, fill=tk.X)
+        ttk.Button(button_frame, text="Cadastrar Matéria", command=lambda: self.cadastrar_materia_popup(frm)).pack(side=tk.LEFT, padx=(0,5))
+        tree = ttk.Treeview(frm, columns=("id","nome"), show="headings", height=12)
+        ttk.Button(button_frame, text="Excluir Matéria Selecionada", command=lambda: self.delete_selected_materia(tree)).pack(side=tk.LEFT)
+        tree.heading("id", text="ID")
+        tree.heading("nome", text="Matéria")
+        tree.column("id", width=50, anchor=tk.CENTER)
+        tree.pack(fill=tk.BOTH, expand=True, pady=8)
+        self.refresh_materias_tree(tree)
+
+    def delete_selected_materia(self, tree):
+        selected_item = tree.selection()
+        if not selected_item:
+            messagebox.showwarning("Excluir", "Selecione uma matéria para excluir.")
+            return
+        materia_id = int(tree.item(selected_item[0])['values'][0])
+        materia_nome = tree.item(selected_item[0])['values'][1]
+        if messagebox.askyesno("Confirmar Exclusão", f"Tem certeza que deseja excluir a matéria '{materia_nome}'?\nTODAS as notas lançadas para esta matéria serão perdidas permanentemente."):
+            delete_materia(materia_id)
+            messagebox.showinfo("Sucesso", f"Matéria '{materia_nome}' foi excluída com sucesso.")
+            self.refresh_materias_tree(tree)
+
+    def refresh_materias_tree(self, tree):
+        for i in tree.get_children():
+            tree.delete(i)
+        for mid, nome in list_materias_for_prof(self.current_user[0]):
+            tree.insert("", tk.END, values=(mid, nome))
+
+    def cadastrar_materia_popup(self, parent_frame):
+        popup = tk.Toplevel(self.root)
+        popup.title("Cadastrar Matéria")
+        ttk.Label(popup, text="Nome da matéria:").grid(row=0, column=0, padx=8, pady=6, sticky=tk.W)
+        e_nome = ttk.Entry(popup, width=40)
+        e_nome.grid(row=0, column=1, padx=8, pady=6)
+        def salvar():
+            mid = add_materia(e_nome.get().strip(), self.current_user[0])
+            messagebox.showinfo("Cadastrar", f"Matéria criada com ID {mid}")
+            tree = parent_frame.children['!treeview']
+            self.refresh_materias_tree(tree)
+            popup.destroy()
+        ttk.Button(popup, text="Salvar", command=salvar).grid(row=1, column=1, pady=10, sticky=tk.E)
+
+    def build_lancar_notas_tab(self, parent):
+        frm = ttk.Frame(parent)
+        frm.pack(fill=tk.BOTH, expand=True)
+        left = ttk.Frame(frm)
+        left.pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=6)
+        ttk.Label(left, text="Alunos:").pack(anchor=tk.W)
+        self.lb_alunos = tk.Listbox(left, width=30, height=15, exportselection=0)
+        self.lb_alunos.pack(pady=6)
+        self.lb_alunos.bind('<<ListboxSelect>>', self.load_grades)
+        for uid, nome in list_users("aluno"):
+            self.lb_alunos.insert(tk.END, f"{uid} - {nome}")
+        mid_frame = ttk.Frame(frm)
+        mid_frame.pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=6)
+        ttk.Label(mid_frame, text="Matérias:").pack(anchor=tk.W)
+        self.lb_materias = tk.Listbox(mid_frame, width=30, height=15, exportselection=0)
+        self.lb_materias.pack(pady=6)
+        self.lb_materias.bind('<<ListboxSelect>>', self.load_grades)
+        for mid, nome in list_materias_for_prof(self.current_user[0]):
+            self.lb_materias.insert(tk.END, f"{mid} - {nome}")
+        right = ttk.Frame(frm)
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=10, pady=6)
+        ttk.Label(right, text="Notas").pack(anchor=tk.W)
+        campos = ttk.Frame(right)
+        campos.pack(pady=8, anchor=tk.NW)
+        self.e_a1 = ttk.Entry(campos, width=10); self.e_a2 = ttk.Entry(campos, width=10)
+        self.e_a3 = ttk.Entry(campos, width=10); self.e_a4 = ttk.Entry(campos, width=10)
+        for i, e in enumerate([self.e_a1, self.e_a2, self.e_a3, self.e_a4], start=1):
+            ttk.Label(campos, text=f"Avaliação {i}:").grid(row=i-1, column=0, sticky=tk.W, pady=4)
+            e.grid(row=i-1, column=1, pady=4)
+        button_frame_notas = ttk.Frame(right)
+        button_frame_notas.pack(pady=6, anchor=tk.W)
+        ttk.Button(button_frame_notas, text="Salvar Notas", command=self.salvar_notas_btn).pack(side=tk.LEFT, padx=(0,5))
+        ttk.Button(button_frame_notas, text="Limpar Notas", command=self.limpar_notas_btn).pack(side=tk.LEFT)
+
+    def load_grades(self, event=None):
+        sel_a = self.lb_alunos.curselection()
+        sel_m = self.lb_materias.curselection()
+        for entry in [self.e_a1, self.e_a2, self.e_a3, self.e_a4]:
+            entry.delete(0, tk.END)
+        if not sel_a or not sel_m:
+            return
+        aluno_text = self.lb_alunos.get(sel_a[0])
+        materia_text = self.lb_materias.get(sel_m[0])
+        id_aluno = int(aluno_text.split(" - ")[0])
+        id_materia = int(materia_text.split(" - ")[0])
+        notas = get_notas_for_specific_student_and_subject(id_aluno, id_materia)
+        if notas:
+            entries = [self.e_a1, self.e_a2, self.e_a3, self.e_a4]
+            for i, nota in enumerate(notas):
+                if nota is not None:
+                    entries[i].insert(0, str(nota))
+
+    def salvar_notas_btn(self):
+        sel_a = self.lb_alunos.curselection()
+        sel_m = self.lb_materias.curselection()
+        if not sel_a or not sel_m:
+            messagebox.showwarning("Salvar", "Selecione aluno e matéria.")
+            return
+        aluno_text = self.lb_alunos.get(sel_a[0])
+        materia_text = self.lb_materias.get(sel_m[0])
+        id_aluno = int(aluno_text.split(" - ")[0])
+        id_materia = int(materia_text.split(" - ")[0])
+        try:
+            notas_input = [e.get().replace(",", ".").strip() for e in [self.e_a1, self.e_a2, self.e_a3, self.e_a4]]
+            notas = [float(n) if n != '' else None for n in notas_input]
+            if any(n is not None and (n < 0 or n > 10) for n in notas):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Erro", "Notas devem ser números entre 0 e 10.")
+            return
+        media = upsert_notas(id_aluno, id_materia, *notas)
+        if media is not None:
+            messagebox.showinfo("Sucesso", f"Notas salvas. Média: {media:.2f}")
+        else:
+            messagebox.showinfo("Sucesso", "Notas salvas.")
+
+    def limpar_notas_btn(self):
+        sel_a = self.lb_alunos.curselection()
+        sel_m = self.lb_materias.curselection()
+        if not sel_a or not sel_m:
+            messagebox.showwarning("Limpar", "Selecione aluno e matéria para limpar as notas.")
+            return
+        aluno_text = self.lb_alunos.get(sel_a[0])
+        materia_text = self.lb_materias.get(sel_m[0])
+        if messagebox.askyesno("Confirmar", f"Tem certeza que deseja limpar as notas de '{aluno_text.split(' - ')[1]}' na matéria '{materia_text.split(' - ')[1]}'?"):
+            id_aluno = int(aluno_text.split(" - ")[0])
+            id_materia = int(materia_text.split(" - ")[0])
+            upsert_notas(id_aluno, id_materia, None, None, None, None)
+            self.load_grades()
+            messagebox.showinfo("Sucesso", "Notas limpas.")
+
+    def build_consulta_notas_prof(self, parent):
+        frm = ttk.Frame(parent)
+        frm.pack(fill=tk.BOTH, expand=True)
+        select_frame = ttk.Frame(frm)
+        select_frame.pack(fill=tk.X, pady=5)
+        ttk.Label(select_frame, text="Selecione um aluno:").pack(side=tk.LEFT, padx=5)
+        self.consult_aluno_var = tk.StringVar()
+        alunos_dict = {f"{nome} (ID: {uid})": uid for uid, nome in list_users("aluno")}
+        self.consult_aluno_cb = ttk.Combobox(select_frame, textvariable=self.consult_aluno_var, values=list(alunos_dict.keys()), state="readonly")
+        self.consult_aluno_cb.pack(side=tk.LEFT, padx=5, expand=True, fill=tk.X)
+        self.consult_aluno_cb.bind("<<ComboboxSelected>>", self.refresh_consulta_notas_prof)
+        cols = ("Matéria", "A1", "A2", "A3", "A4", "Média")
+        self.consult_tree = ttk.Treeview(frm, columns=cols, show="headings", height=14)
+        for c in cols:
+            self.consult_tree.heading(c, text=c)
+            self.consult_tree.column(c, anchor=tk.CENTER, width=100)
+        self.consult_tree.pack(fill=tk.BOTH, expand=True, pady=8)
+        self.consult_tree.tag_configure('baixo', background='#FFCDD2', foreground='black')
+        self.consult_tree.tag_configure('aprovado', background='#C8E6C9', foreground='black')
+        self.consult_media_geral_label = ttk.Label(frm, text="Média Geral: --", font=("Helvetica", 12, "bold"))
+        self.consult_media_geral_label.pack(anchor=tk.E, pady=6)
+
+    def refresh_consulta_notas_prof(self, event=None):
+        selected_text = self.consult_aluno_var.get()
+        if not selected_text: return
+        try:
+            aluno_id = int(selected_text.split("(ID: ")[1][:-1])
+        except (IndexError, ValueError): return
+        for i in self.consult_tree.get_children():
+            self.consult_tree.delete(i)
+        rows = get_notas_for_student(aluno_id)
+        medias = []
+        for mnome, a1, a2, a3, a4, media, mid in rows:
+            valores_formatados = [f"{n:.2f}" if n is not None else "" for n in [a1, a2, a3, a4]]
+            media_formatada = f"{media:.2f}" if media is not None else ""
+            tags = ()
+            if media is not None: tags = ('aprovado',) if media >= 6.0 else ('baixo',)
+            self.consult_tree.insert("", tk.END, values=(mnome, *valores_formatados, media_formatada), tags=tags)
+            if media is not None: medias.append(media)
+        geral = round(sum(medias)/len(medias), 2) if medias else 0.0
+        self.consult_media_geral_label.config(text=f"Média Geral: {geral:.2f}")
+        
+    # ---------- ALUNO ----------
+    def show_aluno_dashboard(self):
+        for w in self.aluno_frame.winfo_children():
+            w.destroy()
+        self.aluno_frame.pack(fill=tk.BOTH, expand=True)
+        header = ttk.Frame(self.aluno_frame)
+        header.pack(fill=tk.X)
+        ttk.Label(header, text=f"Painel do Aluno — {self.current_user[1]}", font=("Helvetica", 16)).pack(side=tk.LEFT)
+        ttk.Button(header, text="Logout", command=self.logout).pack(side=tk.RIGHT)
+        content = ttk.Frame(self.aluno_frame, padding=10)
+        content.pack(fill=tk.BOTH, expand=True)
+        cols = ("Matéria", "A1", "A2", "A3", "A4", "Média")
+        self.aluno_tree = ttk.Treeview(content, columns=cols, show="headings", height=14)
+        for c in cols:
+            self.aluno_tree.heading(c, text=c)
+            self.aluno_tree.column(c, anchor=tk.CENTER, width=100)
+        self.aluno_tree.pack(fill=tk.BOTH, expand=True, pady=8)
+        self.aluno_tree.tag_configure('baixo', background='#FFCDD2', foreground='black')
+        self.aluno_tree.tag_configure('aprovado', background='#C8E6C9', foreground='black')
+        self.media_geral_label_aluno = ttk.Label(content, text="Média Geral: --", font=("Helvetica", 12, "bold"))
+        self.media_geral_label_aluno.pack(anchor=tk.E, pady=6)
+        self.refresh_aluno_dashboard()
+
+    def refresh_aluno_dashboard(self):
+        for i in self.aluno_tree.get_children():
+            self.aluno_tree.delete(i)
+        rows = get_notas_for_student(self.current_user[0])
+        medias = []
+        for mnome, a1, a2, a3, a4, media, mid in rows:
+            valores_formatados = [f"{n:.2f}" if n is not None else "" for n in [a1, a2, a3, a4]]
+            media_formatada = f"{media:.2f}" if media is not None else ""
+            tags = ()
+            if media is not None: tags = ('aprovado',) if media >= 6.0 else ('baixo',)
+            self.aluno_tree.insert("", tk.END, values=(mnome, *valores_formatados, media_formatada), tags=tags)
+            if media is not None: medias.append(media)
+        geral = round(sum(medias)/len(medias), 2) if medias else 0.0
+        self.media_geral_label_aluno.config(text=f"Média Geral: {geral:.2f}")
+        self.media_geral_label_aluno.config(foreground="green" if geral >= 6.0 else "red")
+
+# ---------- MAIN ----------
+if __name__ == "__main__":
+    init_db()
+    create_sample_account_if_none()
+    root = tk.Tk()
+    app = App(root)
+    root.mainloop()
